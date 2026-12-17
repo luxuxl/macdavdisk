@@ -1,0 +1,874 @@
+// davmount: mount a WebDAV share as a disk on macOS via a user-space NFSv3 server.
+//
+// Architecture (same idea as FUSE-T, built from open-source parts):
+//
+//	WebDAV (HTTPS) <--HTTP--> [davmount: WebDAV client + user-space NFSv3 server]
+//	                                    ^ NFSv3 over loopback
+//	                                    |
+//	                              mount_nfs -> mountpoint
+//
+// Design: a local mirror cache (default ~/.davmount/cache) mirrors the WebDAV tree.
+//   - Reads: lazily fetch directory listings (PROPFIND) and file contents (GET)
+//     into the cache, then serve NFS from real local files (reliable seek/random read).
+//   - Writes: go to the local cache (fast); pushed back to WebDAV via PUT on
+//     file close and by a periodic sync loop.
+package main
+
+import (
+	"crypto/tls"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/go-git/go-billy/v5"
+	"github.com/studio-b12/gowebdav"
+	"github.com/willscott/go-nfs"
+	nfshelpers "github.com/willscott/go-nfs/helpers"
+)
+
+var debug bool
+
+func dprintf(f string, a ...interface{}) {
+	if debug {
+		log.Printf("[dbg] "+f, a...)
+	}
+}
+
+// faultTransport is a test-only mechanism: while `blockFile` exists, every
+// WebDAV HTTP request fails immediately with a simulated network error.
+// This lets us test network-outage recovery deterministically without touching
+// system firewalls. In normal use blockFile is empty and it is a no-op.
+type faultTransport struct {
+	base      http.RoundTripper
+	blockFile string
+}
+
+func (t *faultTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.blockFile != "" {
+		if _, err := os.Stat(t.blockFile); err == nil {
+			return nil, fmt.Errorf("simulated network outage (block file present)")
+		}
+	}
+	return t.base.RoundTrip(req)
+}
+
+// mirrorFS implements billy.Filesystem backed by a local cache mirrored from WebDAV.
+type mirrorFS struct {
+	client    *gowebdav.Client
+	root      string
+	cache     string
+	mu        sync.Mutex
+	loaded    map[string]bool      // dirs whose listing has been fetched
+	sizeHint  map[string]int64     // remote size for unfetched placeholders
+	pending   map[string]bool      // true = local sparse placeholder, content NOT downloaded yet
+	dirty     map[string]time.Time // path -> last modification time (unsynced)
+	uploading map[string]bool
+	stop      chan struct{}
+}
+
+func newMirrorFS(client *gowebdav.Client, root, cache string) *mirrorFS {
+	os.MkdirAll(cache, 0755)
+	f := &mirrorFS{
+		client: client, root: root, cache: cache,
+		loaded: map[string]bool{}, sizeHint: map[string]int64{},
+		pending: map[string]bool{},
+		dirty:   map[string]time.Time{}, uploading: map[string]bool{},
+		stop: make(chan struct{}),
+	}
+	// Recover from a crash: clean partial downloads and re-discover unsynced
+	// writes. Dirty state is persisted as a sidecar marker so a hard kill does
+	// not silently lose writes that were still in the quiet period.
+	filepath.Walk(cache, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info == nil || info.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(p, ".davtmp") {
+			os.Remove(p)
+		} else if strings.HasSuffix(p, ".dirty") {
+			v := "/" + filepath.ToSlash(strings.TrimPrefix(filepath.Clean(p), cache))
+			v = strings.TrimSuffix(v, ".dirty")
+			f.dirty[key(v)] = time.Now()
+			os.Remove(p) // marker consumed; will be recreated if still dirty
+		}
+		return nil
+	})
+	return f
+}
+
+// markDirty records a write both in memory and as a crash-survivable sidecar.
+func (f *mirrorFS) markDirty(v string, t time.Time) {
+	v = key(v)
+	f.mu.Lock()
+	f.dirty[v] = t
+	f.mu.Unlock()
+	if err := os.WriteFile(f.local(v)+".dirty", []byte(t.Format(time.RFC3339Nano)), 0644); err != nil {
+		dprintf("markDirty sidecar %q: %v", v, err)
+	}
+}
+func (f *mirrorFS) clearDirty(v string) {
+	v = key(v)
+	f.mu.Lock()
+	delete(f.dirty, v)
+	f.mu.Unlock()
+	os.Remove(f.local(v) + ".dirty")
+}
+
+// key normalizes any virtual path to a single canonical form used as map key.
+func key(v string) string {
+	v = strings.TrimPrefix(v, "/")
+	if v == "" || v == "." {
+		return "/"
+	}
+	return "/" + v
+}
+
+func (f *mirrorFS) local(v string) string {
+	v = strings.TrimPrefix(v, "/")
+	if v == "" {
+		return f.cache
+	}
+	return filepath.Join(f.cache, filepath.FromSlash(v))
+}
+func (f *mirrorFS) remote(v string) string {
+	v = strings.TrimPrefix(v, "/")
+	if v == "" {
+		return f.root
+	}
+	return strings.TrimSuffix(f.root, "/") + "/" + v
+}
+
+// listDir lists a remote directory once and creates local placeholders.
+// It does NOT trigger further prefetch of child directories.
+func (f *mirrorFS) listDir(v string) error {
+	v = key(v)
+	f.mu.Lock()
+	if f.loaded[v] {
+		f.mu.Unlock()
+		return nil
+	}
+	f.loaded[v] = true
+	f.mu.Unlock()
+
+	entries, err := f.client.ReadDir(f.remote(v))
+	if err != nil {
+		return err
+	}
+	var subdirs []string
+	for _, e := range entries {
+		child := key(path.Join(v, e.Name()))
+		lp := f.local(child)
+		if e.IsDir() {
+			os.MkdirAll(lp, 0755)
+			subdirs = append(subdirs, child)
+			// Mark children as known (not yet listed) so Stat/OpenFile don't
+			// re-fetch the parent just because a child directory was touched.
+			// We track "listed" separately in loaded; here just ensure an entry
+			// exists so attr lookups are served from the local placeholder.
+			f.mu.Lock()
+			f.loaded[child] = false // content not listed yet, but it exists
+			f.mu.Unlock()
+		} else {
+			if _, err := os.Lstat(lp); os.IsNotExist(err) {
+				os.MkdirAll(filepath.Dir(lp), 0755)
+				// Create a SPARSE placeholder: logical size = remote size, but
+				// no data downloaded (occupies ~0 bytes on disk). This makes
+				// ls -l / Finder show the correct size without fetching content.
+				sp, err := os.Create(lp)
+				if err == nil {
+					sp.Truncate(e.Size()) // sparse; allocates no blocks
+					sp.Close()
+					os.Chtimes(lp, e.ModTime(), e.ModTime())
+				}
+			}
+			f.mu.Lock()
+			f.sizeHint[child] = e.Size()
+			f.pending[child] = true // content not downloaded yet
+			f.mu.Unlock()
+		}
+	}
+	return nil
+}
+
+// fetchDir lists a directory and asynchronously prefetches its direct children
+// (one level, bounded) so stepping into a sibling folder is instant, without
+// recursively walking the entire tree.
+func (f *mirrorFS) fetchDir(v string) error {
+	if err := f.listDir(v); err != nil {
+		return err
+	}
+	v = key(v)
+	// Collect child dirs from the local placeholders created by listDir.
+	entries, err := os.ReadDir(f.local(v))
+	if err != nil {
+		return nil
+	}
+	var subdirs []string
+	for _, e := range entries {
+		if e.IsDir() {
+			subdirs = append(subdirs, key(path.Join(v, e.Name())))
+		}
+	}
+	if len(subdirs) == 0 {
+		return nil
+	}
+	go func() {
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		for _, d := range subdirs {
+			f.mu.Lock()
+			done := f.loaded[d]
+			f.mu.Unlock()
+			if done {
+				continue
+			}
+			sem <- struct{}{}
+			wg.Add(1)
+			go func(d string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				f.listDir(d) // one level only: no further prefetch
+			}(d)
+		}
+		wg.Wait()
+	}()
+	return nil
+}
+
+// fetchFile downloads the full remote file into the cache via a STREAM, so
+// peak memory stays bounded (a 100MB file must not allocate 100MB+ in RAM).
+func (f *mirrorFS) fetchFile(v string) error {
+	lp := f.local(v)
+	tmp := lp + ".davtmp"
+	stream, err := f.client.ReadStream(f.remote(v))
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	out, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, 256*1024)
+	if _, err := io.CopyBuffer(out, stream, buf); err != nil {
+		out.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, lp); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	delete(f.pending, v) // content now local
+	f.mu.Unlock()
+	return nil
+}
+
+// pushFile uploads a dirty local file to WebDAV.
+func (f *mirrorFS) pushFile(v string) error {
+	f.mu.Lock()
+	if _, ok := f.dirty[v]; !ok {
+		f.mu.Unlock()
+		return nil
+	}
+	if f.uploading[v] {
+		f.mu.Unlock()
+		return nil
+	}
+	f.uploading[v] = true
+	before := f.dirty[v] // snapshot; if it changes during PUT, re-sync needed
+	f.mu.Unlock()
+	defer func() { f.mu.Lock(); delete(f.uploading, v); f.mu.Unlock() }()
+	data, err := os.ReadFile(f.local(v))
+	if err != nil {
+		return err
+	}
+	if err := f.client.Write(f.remote(v), data, 0644); err != nil {
+		log.Printf("pushFile %q failed: %v", v, err)
+		return err
+	}
+	f.mu.Lock()
+	// Only clear dirty if it wasn't re-marked during the PUT. Otherwise the
+	// newer local change would be lost (classic lost-update race).
+	cur, ok := f.dirty[v]
+	clear := ok && cur.Equal(before)
+	f.mu.Unlock()
+	if clear {
+		f.clearDirty(v)
+	}
+	return nil
+}
+
+// warmup pre-lists the directory tree in the background so Finder's automatic
+// scan (which walks every folder of a newly mounted volume) hits the local
+// cache instead of issuing hundreds of serial PROPFINDs that stall the UI.
+// Only directory metadata is fetched; file CONTENT stays on-demand.
+func (f *mirrorFS) warmup(maxDepth int) {
+	current := []string{"/"}
+	for depth := 0; depth < maxDepth && len(current) > 0; depth++ {
+		var next []string
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 8) // cap concurrent PROPFINDs
+		for _, v := range current {
+			f.mu.Lock()
+			loaded := f.loaded[v]
+			f.mu.Unlock()
+			if loaded {
+				continue
+			}
+			select {
+			case <-f.stop:
+				return
+			default:
+			}
+			sem <- struct{}{}
+			wg.Add(1)
+			go func(v string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if err := f.fetchDir(v); err != nil {
+					return
+				}
+				entries, err := os.ReadDir(f.local(v))
+				if err != nil {
+					return
+				}
+				for _, e := range entries {
+					if e.IsDir() {
+						mu.Lock()
+						next = append(next, key(path.Join(v, e.Name())))
+						mu.Unlock()
+					}
+				}
+			}(v)
+		}
+		wg.Wait()
+		current = next
+	}
+}
+
+func (f *mirrorFS) syncLoop() {
+	t := time.NewTicker(1 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			f.mu.Lock()
+			var paths []string
+			for p, mt := range f.dirty {
+				if time.Since(mt) >= 1500*time.Millisecond { // quiet period
+					paths = append(paths, p)
+				}
+			}
+			f.mu.Unlock()
+			for _, p := range paths {
+				f.pushFile(p)
+			}
+		case <-f.stop:
+			return
+		}
+	}
+}
+
+func (f *mirrorFS) syncAll() {
+	f.mu.Lock()
+	paths := make([]string, 0, len(f.dirty))
+	for p := range f.dirty {
+		paths = append(paths, p)
+	}
+	f.mu.Unlock()
+	for _, p := range paths {
+		if err := f.pushFile(p); err != nil {
+			log.Printf("final sync %q: %v", p, err)
+		}
+	}
+}
+
+// ---------- billy.Filesystem ----------
+
+func (f *mirrorFS) Create(v string) (billy.File, error) {
+	v = key(v)
+	lp := f.local(v)
+	os.MkdirAll(filepath.Dir(lp), 0755)
+	file, err := os.Create(lp)
+	if err != nil {
+		return nil, err
+	}
+	// Mark dirty; the quiet-period sync loop collapses the create + subsequent
+	// writes into a single final PUT, so no race with partial content.
+	f.markDirty(v, time.Now())
+	return &mFile{File: file, fs: f, v: v}, nil
+}
+
+func (f *mirrorFS) Open(v string) (billy.File, error) { return f.OpenFile(v, os.O_RDONLY, 0) }
+
+func (f *mirrorFS) OpenFile(v string, flag int, perm os.FileMode) (billy.File, error) {
+	v = key(v)
+	parent := path.Dir(v)
+	if parent != "/" {
+		f.mu.Lock()
+		loaded := f.loaded[parent]
+		f.mu.Unlock()
+		if !loaded {
+			f.fetchDir(parent)
+		}
+	}
+	lp := f.local(v)
+	os.MkdirAll(filepath.Dir(lp), 0755)
+	// If not in cache at all (e.g. direct access without a prior listing),
+	// stat remote and create a sparse placeholder + pending marker.
+	if _, err := os.Lstat(lp); os.IsNotExist(err) {
+		rinfo, serr := f.client.Stat(f.remote(v))
+		if serr == nil && !rinfo.IsDir() {
+			sp, _ := os.Create(lp)
+			if sp != nil {
+				sp.Truncate(rinfo.Size())
+				sp.Close()
+				os.Chtimes(lp, rinfo.ModTime(), rinfo.ModTime())
+			}
+			f.mu.Lock()
+			f.sizeHint[v] = rinfo.Size()
+			f.pending[v] = true
+			f.mu.Unlock()
+		}
+	}
+	// Keep the ORIGINAL flag for read/write detection; masking below must not
+	// turn O_RDONLY into O_CREATE (that would falsely mark reads as writes).
+	origFlag := flag
+	// go-nfs CREATE passes O_EXCL (exclusive create). Our local file is a
+	// mirror that already exists; honoring O_EXCL would fail every overwrite
+	// with EEXIST. Strip it and add O_CREATE only for actual write opens.
+	openFlag := flag &^ os.O_EXCL
+	if origFlag != os.O_RDONLY {
+		openFlag |= os.O_CREATE
+	}
+	file, err := os.OpenFile(lp, openFlag, perm)
+	if err != nil {
+		return nil, err
+	}
+	if origFlag != os.O_RDONLY {
+		// Opening for write: materialize content first (so a partial write
+		// doesn't corrupt a sparse placeholder), then mark dirty.
+		f.mu.Lock()
+		pending := f.pending[v]
+		f.mu.Unlock()
+		if pending {
+			if err := f.fetchFile(v); err != nil {
+				file.Close()
+				return nil, err
+			}
+			// reopen on the now-complete file
+			file.Close()
+			file, err = os.OpenFile(lp, openFlag, perm)
+			if err != nil {
+				return nil, err
+			}
+		}
+		f.markDirty(v, time.Now())
+	}
+	// Read path does NOT download here. mFile.ReadAt downloads on first real read.
+	return &mFile{File: file, fs: f, v: v}, nil
+}
+
+func (f *mirrorFS) Stat(v string) (os.FileInfo, error) {
+	v = key(v)
+	lp := f.local(v)
+	if st, err := os.Stat(lp); err == nil {
+		return st, nil
+	}
+	parent := path.Dir(v)
+	if parent != "/" {
+		f.fetchDir(parent)
+	}
+	if st, err := os.Stat(lp); err == nil {
+		return st, nil
+	}
+	info, err := f.client.Stat(f.remote(v))
+	if err != nil {
+		return nil, err
+	}
+	os.MkdirAll(filepath.Dir(lp), 0755)
+	if info.IsDir() {
+		os.MkdirAll(lp, 0755)
+	} else {
+		// Sparse placeholder with the REAL remote size, so ls/Finder show it
+		// correctly without downloading content.
+		sp, e := os.Create(lp)
+		if e == nil {
+			sp.Truncate(info.Size())
+			sp.Close()
+			os.Chtimes(lp, info.ModTime(), info.ModTime())
+		}
+		f.mu.Lock()
+		f.sizeHint[v] = info.Size()
+		f.pending[v] = true
+		f.mu.Unlock()
+	}
+	return os.Stat(lp)
+}
+
+func (f *mirrorFS) Rename(a, b string) error {
+	os.MkdirAll(filepath.Dir(f.local(b)), 0755)
+	if err := os.Rename(f.local(a), f.local(b)); err != nil {
+		return err
+	}
+	if err := f.client.Rename(f.remote(a), f.remote(b), true); err != nil {
+		return err
+	}
+	f.clearDirty(a)
+	f.markDirty(b, time.Now())
+	return nil
+}
+func (f *mirrorFS) Remove(v string) error {
+	if err := os.RemoveAll(f.local(v)); err != nil {
+		return err
+	}
+	if err := f.client.RemoveAll(f.remote(v)); err != nil {
+		return err
+	}
+	f.clearDirty(v)
+	return nil
+}
+func (f *mirrorFS) MkdirAll(v string, perm os.FileMode) error {
+	if err := os.MkdirAll(f.local(v), perm); err != nil {
+		return err
+	}
+	return f.client.MkdirAll(f.remote(v), perm)
+}
+
+// billy.Change interface: needed by go-nfs SETATTR (chmod/chown/utimes).
+// WebDAV has no chmod/chown, so these apply to the local cache only.
+func (f *mirrorFS) Chmod(v string, mode os.FileMode) error {
+	return os.Chmod(f.local(key(v)), mode)
+}
+func (f *mirrorFS) Lchown(v string, uid, gid int) error {
+	// Local chown requires privileges; ignore gracefully (WebDAV has no owner).
+	return nil
+}
+func (f *mirrorFS) Chown(v string, uid, gid int) error { return f.Lchown(v, uid, gid) }
+func (f *mirrorFS) Chtimes(v string, atime, mtime time.Time) error {
+	return os.Chtimes(f.local(key(v)), atime, mtime)
+}
+func (f *mirrorFS) TempFile(dir, prefix string) (billy.File, error) {
+	os.MkdirAll(f.local(dir), 0755)
+	tf, err := os.CreateTemp(f.local(dir), prefix)
+	if err != nil {
+		return nil, err
+	}
+	return &mFile{File: tf, fs: f, v: path.Join(dir, filepath.Base(tf.Name()))}, nil
+}
+func (f *mirrorFS) ReadDir(v string) ([]os.FileInfo, error) {
+	if err := f.fetchDir(v); err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(f.local(v))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]os.FileInfo, 0, len(entries))
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil {
+			out = append(out, info)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name() < out[j].Name() })
+	return out, nil
+}
+func (f *mirrorFS) Join(e ...string) string             { return path.Join(e...) }
+func (f *mirrorFS) Separator() string                   { return "/" }
+func (f *mirrorFS) Root() string                        { return f.cache }
+func (f *mirrorFS) Lstat(v string) (os.FileInfo, error) { return f.Stat(v) }
+func (f *mirrorFS) Symlink(t, l string) error           { return fmt.Errorf("symlinks unsupported") }
+func (f *mirrorFS) Readlink(l string) (string, error)   { return "", os.ErrNotExist }
+func (f *mirrorFS) Chroot(v string) (billy.Filesystem, error) {
+	nf := *f
+	nf.cache = f.local(v)
+	nf.loaded = map[string]bool{}
+	return &nf, nil
+}
+
+// mFile wraps a local *os.File; Close pushes writes back to WebDAV.
+type mFile struct {
+	*os.File
+	fs *mirrorFS
+	v  string
+}
+
+func (m *mFile) Name() string               { return filepath.Base(m.v) }
+func (m *mFile) Info() (os.FileInfo, error) { return m.File.Stat() }
+func (m *mFile) Lock() error                { return nil }
+func (m *mFile) Unlock() error              { return nil }
+
+// fillRange materializes the file on first real read. Strategy: on the FIRST
+// read, download the WHOLE file in one GET (fast: ~20MB/s over one connection),
+// not one HTTP Range request per 4KB NFS READ (that was ~1500 requests and 26s
+// for a 6MB file). After the single download, every ReadAt is served locally.
+// Browsing (Stat/ReadDir/Open+Seek) never calls this, so it stays on-demand.
+func (m *mFile) fillRange(off int64, length int) error {
+	m.fs.mu.Lock()
+	pending := m.fs.pending[m.v]
+	m.fs.mu.Unlock()
+	if !pending || length <= 0 {
+		return nil
+	}
+	// Serialize so only one goroutine downloads this file.
+	m.fs.mu.Lock()
+	if !m.fs.pending[m.v] {
+		m.fs.mu.Unlock()
+		return nil
+	}
+	waiter := false
+	if m.fs.uploading[m.v] {
+		waiter = true
+		m.fs.mu.Unlock()
+		// wait for the other downloader to finish
+		for i := 0; i < 600; i++ {
+			m.fs.mu.Lock()
+			done := !m.fs.pending[m.v]
+			m.fs.mu.Unlock()
+			if done {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	} else {
+		m.fs.uploading[m.v] = true
+		m.fs.mu.Unlock()
+		defer func() {
+			m.fs.mu.Lock()
+			delete(m.fs.uploading, m.v)
+			m.fs.mu.Unlock()
+		}()
+		if err := m.fs.fetchFile(m.v); err != nil {
+			return err
+		}
+	}
+	// Both downloader and waiters must re-open the fd: the cache file was
+	// replaced by fetchFile, so our old fd may still point at the sparse file.
+	cur, _ := m.File.Seek(0, io.SeekCurrent)
+	m.File.Close()
+	var err error
+	m.File, err = os.Open(m.fs.local(m.v))
+	if err != nil {
+		return err
+	}
+	_ = waiter
+	m.File.Seek(cur, io.SeekStart)
+	return nil
+}
+
+// Read and ReadAt fill only the requested range before serving it locally.
+func (m *mFile) Read(p []byte) (int, error) {
+	off, _ := m.File.Seek(0, io.SeekCurrent)
+	if err := m.fillRange(off, len(p)); err != nil {
+		return 0, err
+	}
+	return m.File.Read(p)
+}
+func (m *mFile) ReadAt(p []byte, off int64) (int, error) {
+	if err := m.fillRange(off, len(p)); err != nil {
+		return 0, err
+	}
+	return m.File.ReadAt(p, off)
+}
+
+func (m *mFile) Write(p []byte) (int, error) {
+	return m.File.Write(p)
+}
+func (m *mFile) WriteAt(p []byte, off int64) (int, error) {
+	return m.File.WriteAt(p, off)
+}
+
+func (m *mFile) Close() error {
+	if err := m.File.Close(); err != nil {
+		return err
+	}
+	// Refresh the dirty timestamp so syncLoop uploads only after a quiet
+	// period (go-nfs opens/closes the file on every WRITE chunk).
+	m.fs.mu.Lock()
+	if _, ok := m.fs.dirty[m.v]; ok {
+		m.fs.dirty[m.v] = time.Now()
+		os.WriteFile(m.fs.local(m.v)+".dirty", []byte(time.Now().Format(time.RFC3339Nano)), 0644)
+	}
+	m.fs.mu.Unlock()
+	return nil
+}
+
+// ---------- main ----------
+
+func main() {
+	url := flag.String("url", "", "WebDAV base URL (required, e.g. https://nas.example.com:5006/)")
+	user := flag.String("user", "", "WebDAV username")
+	pass := flag.String("pass", "", "WebDAV password")
+
+	// Two knobs that matter:
+	//  serverName : name shown in Finder sidebar under "Connected Servers"
+	//               (written to /etc/hosts so macOS can resolve it).
+	//  remotePath : which WebDAV folder becomes the ROOT of the mounted disk.
+	//  volumePath : local mount path; its last component is the Finder disk name.
+	//               e.g. "~/folder1" -> disk "folder1", contents of remotePath.
+	serverName := flag.String("server-name", "NAS",
+		"server name shown in Finder sidebar (added to /etc/hosts unless -no-hosts)")
+	remotePath := flag.String("remote-path", "/",
+		"WebDAV folder to mount as the disk root, e.g. /迅雷下载")
+	volumePath := flag.String("volume-path", "",
+		"local mount path; last component is the Finder disk name (default ~/NAS)")
+
+	// Backwards-compatible aliases (deprecated; use the long names above).
+	oldName := flag.String("name", "", "(deprecated) alias of -server-name")
+	oldRemote := flag.String("remote", "", "(deprecated) alias of -remote-path")
+	oldVolume := flag.String("volume-name", "", "(deprecated) alias of -volume-path")
+	oldMount := flag.String("mount", "", "(deprecated) alias of -volume-path")
+
+	listen := flag.String("listen", "127.0.0.1:52199", "NFS listen address")
+	insecure := flag.Bool("insecure", false, "skip TLS verification")
+	cacheDir := flag.String("cache", "", "local cache dir (default ~/.davmount/cache)")
+	noHosts := flag.Bool("no-hosts", false, "don't touch /etc/hosts (server shows as localhost)")
+	faultFile := flag.String("fault-file", "", "test only: while this file exists, all WebDAV requests fail")
+	dbg := flag.Bool("debug", false, "debug logging")
+	flag.Parse()
+	debug = *dbg
+	if *url == "" {
+		log.Fatal("provide -url (WebDAV base URL)")
+	}
+	if *user == "" || *pass == "" {
+		log.Fatal("provide -user and -pass")
+	}
+	// Resolve aliases.
+	if *oldName != "" && *serverName == "NAS" {
+		*serverName = *oldName
+	}
+	if *oldRemote != "" && *remotePath == "/" {
+		*remotePath = *oldRemote
+	}
+	if *oldVolume != "" && *volumePath == "" {
+		*volumePath = *oldVolume
+	}
+	if *oldMount != "" && *volumePath == "" {
+		*volumePath = *oldMount
+	}
+	if *cacheDir == "" {
+		h, _ := os.UserHomeDir()
+		*cacheDir = filepath.Join(h, ".davmount", "cache")
+	}
+	// Expand ~ and default to ~/NAS.
+	home, _ := os.UserHomeDir()
+	if *volumePath == "" {
+		*volumePath = filepath.Join(home, "NAS")
+	} else if strings.HasPrefix(*volumePath, "~/") {
+		*volumePath = filepath.Join(home, (*volumePath)[2:])
+	} else if *volumePath == "~" {
+		*volumePath = home
+	}
+	volumeName := filepath.Base(*volumePath)
+	mountPoint := *volumePath
+	if !*noHosts {
+		if err := ensureHosts(*serverName); err != nil {
+			log.Printf("hosts update failed (server shows as localhost): %v", err)
+		}
+	}
+
+	client := gowebdav.NewClient(*url, *user, *pass)
+	baseTransport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: *insecure}}
+	client.SetTransport(&faultTransport{base: baseTransport, blockFile: *faultFile})
+	client.SetTimeout(60 * time.Second)
+
+	fs := newMirrorFS(client, *remotePath, *cacheDir)
+	if _, err := fs.client.Stat(fs.remote("/")); err != nil {
+		log.Fatalf("WebDAV root unreachable: %v", err)
+	}
+	go fs.syncLoop()
+	// Light warmup: just the top level. Deeper dirs are prefetched lazily
+	// (siblings) when one is actually accessed, avoiding a full-tree scan.
+	go fs.warmup(1)
+
+	cacheHandler := nfshelpers.NewCachingHandler(nfshelpers.NewNullAuthHandler(fs), 1024)
+	listener, err := net.Listen("tcp", *listen)
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
+	fmt.Printf("davmount on %s\n", listener.Addr())
+	fmt.Printf("  server name (sidebar): %s\n", *serverName)
+	fmt.Printf("  volume name (Finder) : %s\n", volumeName)
+	fmt.Printf("  remote path (root)   : %s\n", *remotePath)
+	fmt.Printf("  mount point          : %s\n", mountPoint)
+	fmt.Printf("mount: sudo mount_nfs -o vers=3,tcp,port=%s,mountport=%s,nolocks,soft,timeo=50,retrans=3 %s:/ '%s'\n",
+		portOf(*listen), portOf(*listen), *serverName, mountPoint)
+
+	go autoMount(*serverName, *listen, mountPoint)
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sig
+		close(fs.stop)
+		fs.syncAll()
+		exec.Command("umount", "-f", mountPoint).Run()
+		listener.Close()
+	}()
+	if err := nfs.Serve(listener, cacheHandler); err != nil {
+		log.Fatalf("serve: %v", err)
+	}
+}
+
+func ensureHosts(name string) error {
+	if name == "" || name == "localhost" {
+		return nil
+	}
+	data, err := os.ReadFile("/etc/hosts")
+	if err != nil {
+		return err
+	}
+	for _, l := range strings.Split(string(data), "\n") {
+		for _, f := range strings.Fields(l) {
+			if f == name {
+				return nil
+			}
+		}
+	}
+	f, err := os.OpenFile("/etc/hosts", os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString("\n127.0.0.1\t" + name + "\n")
+	return err
+}
+
+func autoMount(name, listen, mp string) {
+	time.Sleep(400 * time.Millisecond)
+	os.MkdirAll(mp, 0755)
+	port := portOf(listen)
+	out, err := exec.Command("mount_nfs", "-o",
+		fmt.Sprintf("vers=3,tcp,port=%s,mountport=%s,nolocks,soft,timeo=50,retrans=3", port, port),
+		name+":/", mp).CombinedOutput()
+	if err != nil {
+		log.Printf("mount failed: %v %s", err, out)
+	} else {
+		fmt.Printf("mounted at %s\n", mp)
+	}
+}
+func portOf(addr string) string {
+	_, p, _ := net.SplitHostPort(addr)
+	if p == "" {
+		return "2049"
+	}
+	return p
+}

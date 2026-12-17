@@ -1,0 +1,26 @@
+# 编译产物（二进制不入库，用户自行 go build）
+/davmount
+/macdavdisk
+*.exe
+*.bin
+
+# Go 缓存/测试
+/vendor/
+*.test
+*.out
+
+# 本地缓存与凭据（运行时产生）
+.davmount/
+.davmount_*/
+*.dirty
+*.davtmp
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# 编辑器
+.vscode/
+.idea/
+*~
