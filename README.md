@@ -17,7 +17,15 @@ WebDAV(HTTPS) --HTTP--> [davmount] --NFSv3(127.0.0.1)--> mount_nfs --> 挂载点
 
 ## 安装
 
-**预编译二进制**（Apple Silicon，推荐）：
+**Homebrew**（推荐，Apple Silicon）：
+
+```bash
+brew tap luxuxl/tap
+brew trust luxuxl/tap        # 新 tap 首次需信任
+brew install macdavdisk
+```
+
+**预编译二进制**（不用 Homebrew 的话）：
 
 ```bash
 curl -sSL -o /usr/local/bin/davmount \
