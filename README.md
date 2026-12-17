@@ -96,10 +96,43 @@ RSS 全程 7MB（240s 无泄漏）；kill -9 后 dirty 恢复；缓存外部删�
 
 > 关键：首次读取一次性整文件下载，不能按 4KB 分块发 Range 请求——那样每个 NFS READ 一次 HTTP 往返，会被 RTT 拖垮。瀏覽阶段仍零下载。
 
-## 依赖
+## 安装
 
-- 源码构建需要 Go 1.25+（已用 Go 1.23 工具链自动升级构建）
-- 运行时只需要 `davmount` 这一个二进制（8.9 MB），无需 Go
+### 方式一：下载预编译二进制（推荐，Apple Silicon）
+
+从 [Releases](https://github.com/luxuxl/macdavdisk/releases/latest) 下载 `davmount-arm64`：
+
+```bash
+curl -sSL -o /usr/local/bin/davmount \
+  https://github.com/luxuxl/macdavdisk/releases/download/v1.0.0/davmount-arm64
+chmod +x /usr/local/bin/davmount
+```
+
+或从源码构建（需要 Go 1.25+）：
+
+```bash
+git clone https://github.com/luxuxl/macdavdisk.git
+cd macdavdisk
+go build -o davmount .
+```
+
+### 方式二：配合启动脚本
+
+仓库里的 `mount.sh` 会处理 `/etc/hosts`、挂载和退出清理，凭据从环境变量读取：
+
+```bash
+export DAVMOUNT_URL='https://你的NAS:5006/'
+export DAVMOUNT_USER='用户名'
+export DAVMOUNT_PASS='密码'
+sudo --preserve-env=DAVMOUNT_URL,DAVMOUNT_USER,DAVMOUNT_PASS ./mount.sh \
+  --volume-path ~/NAS
+```
+
+（`mount.sh` 用的是脚本同目录的 `davmount`，若把二进制装到 `/usr/local/bin`，可直接用命令行调用，见下方"直接用二进制"。）
+
+运行时只需要 `davmount` 一个二进制（8.9 MB），无需 Go。
+
+## 依赖
 
 开源库：
 - `github.com/willscott/go-nfs` — 用户态 NFSv3 服务器
