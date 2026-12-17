@@ -3,6 +3,7 @@ name: Update Homebrew tap on release
 # 每次发布/更新 Release 时，自动把新的版本号、下载地址、sha256 同步到
 # luxuxl/homebrew-tap 的 Formula/macdavdisk.rb。
 on:
+  workflow_dispatch:
   release:
     types: [published, edited]
 
