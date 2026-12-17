@@ -20,7 +20,7 @@ jobs:
 
       - name: Update formula from release
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || 'latest' }}
           ASSET_URL: ${{ github.event.release.assets[0].browser_download_url }}
           ASSET_NAME: ${{ github.event.release.assets[0].name }}
           GH_TOKEN: ${{ secrets.TAP_TOKEN }}
@@ -31,8 +31,13 @@ jobs:
           NAME=""
           for asset in $(echo "$ASSET_URL"); do :; done
           # github.event 里 assets 是数组，这里用 API 重新取，确保拿到正确的 arm64 归档
+          if [ "$RELEASE_TAG" = "latest" ]; then
+            REL_PATH="/releases/latest"
+          else
+            REL_PATH="/releases/tags/${RELEASE_TAG}"
+          fi
           URL=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/${{ github.repository }}/releases/tags/${RELEASE_TAG}" \
+            "https://api.github.com/repos/${{ github.repository }}${REL_PATH}" \
             | python3 -c '
           import sys, json
           d = json.load(sys.stdin)
