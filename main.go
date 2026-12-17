@@ -1,13 +1,13 @@
-// davmount: mount a WebDAV share as a disk on macOS via a user-space NFSv3 server.
+// webdav-mount: mount a WebDAV share as a disk on macOS via a user-space NFSv3 server.
 //
 // Architecture (same idea as FUSE-T, built from open-source parts):
 //
-//	WebDAV (HTTPS) <--HTTP--> [davmount: WebDAV client + user-space NFSv3 server]
+//	WebDAV (HTTPS) <--HTTP--> [webdav-mount: WebDAV client + user-space NFSv3 server]
 //	                                    ^ NFSv3 over loopback
 //	                                    |
 //	                              mount_nfs -> mountpoint
 //
-// Design: a local mirror cache (default ~/.davmount/cache) mirrors the WebDAV tree.
+// Design: a local mirror cache (default ~/.webdav-mount/cache) mirrors the WebDAV tree.
 //   - Reads: lazily fetch directory listings (PROPFIND) and file contents (GET)
 //     into the cache, then serve NFS from real local files (reliable seek/random read).
 //   - Writes: go to the local cache (fast); pushed back to WebDAV via PUT on
@@ -739,7 +739,7 @@ func main() {
 
 	listen := flag.String("listen", "127.0.0.1:52199", "NFS listen address")
 	insecure := flag.Bool("insecure", false, "skip TLS verification")
-	cacheDir := flag.String("cache", "", "local cache dir (default ~/.davmount/cache)")
+	cacheDir := flag.String("cache", "", "local cache dir (default ~/.webdav-mount/cache)")
 	noHosts := flag.Bool("no-hosts", false, "don't touch /etc/hosts (server shows as localhost)")
 	faultFile := flag.String("fault-file", "", "test only: while this file exists, all WebDAV requests fail")
 	dbg := flag.Bool("debug", false, "debug logging")
@@ -766,7 +766,7 @@ func main() {
 	}
 	if *cacheDir == "" {
 		h, _ := os.UserHomeDir()
-		*cacheDir = filepath.Join(h, ".davmount", "cache")
+		*cacheDir = filepath.Join(h, ".webdav-mount", "cache")
 	}
 	// Expand ~ and default to ~/NAS.
 	home, _ := os.UserHomeDir()
@@ -804,7 +804,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("listen: %v", err)
 	}
-	fmt.Printf("davmount on %s\n", listener.Addr())
+	fmt.Printf("webdav-mount on %s\n", listener.Addr())
 	fmt.Printf("  server name (sidebar): %s\n", *serverName)
 	fmt.Printf("  volume name (Finder) : %s\n", volumeName)
 	fmt.Printf("  remote path (root)   : %s\n", *remotePath)

@@ -1,4 +1,4 @@
-module macdavdisk
+module webdav-mount
 
 go 1.25.0
 

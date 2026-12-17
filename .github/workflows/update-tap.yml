@@ -1,7 +1,7 @@
 name: Update Homebrew tap on release
 
 # 每次发布/更新 Release 时，自动把新的版本号、下载地址、sha256 同步到
-# luxuxl/homebrew-tap 的 Formula/macdavdisk.rb。
+# luxuxl/homebrew-tap 的 Formula/webdav-mount-mac.rb。
 on:
   workflow_dispatch:
   release:
@@ -26,7 +26,7 @@ jobs:
           GH_TOKEN: ${{ secrets.TAP_TOKEN }}
         run: |
           set -euo pipefail
-          # 找 arm64 的 tar.gz（文件名形如 davmount-<ver>.arm64.tar.gz）
+          # 找 arm64 的 tar.gz（文件名形如 webdav-mount-<ver>.arm64.tar.gz）
           URL=""
           NAME=""
           for asset in $(echo "$ASSET_URL"); do :; done
@@ -51,7 +51,7 @@ jobs:
           # 从 Release 自身的 tag_name 取版本，dispatch 时也正确
           VER=$(echo "$REL_JSON" | python3 -c 'import sys,json;print(json.load(sys.stdin)["tag_name"].lstrip("v"))')
 
-          F="tap/Formula/macdavdisk.rb"
+          F="tap/Formula/webdav-mount-mac.rb"
           python3 - "$F" "$VER" "$URL" "$SHA" <<'PY'
           import sys, re
           f, ver, url, sha = sys.argv[1:5]
@@ -70,11 +70,11 @@ jobs:
           cd tap
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Formula/macdavdisk.rb
+          git add Formula/webdav-mount-mac.rb
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            VER=$(grep -oE 'version "[^"]+"' Formula/macdavdisk.rb | head -1 | cut -d'"' -f2)
-            git commit -m "Update macdavdisk to v${VER}"
+            VER=$(grep -oE 'version "[^"]+"' Formula/webdav-mount-mac.rb | head -1 | cut -d'"' -f2)
+            git commit -m "Update webdav-mount-mac to v${VER}"
             git push
           fi

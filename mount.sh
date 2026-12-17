@@ -1,5 +1,5 @@
 #!/bin/zsh
-# davmount: 把 WebDAV 文件夹挂成 macOS 磁盘（用户态 NFSv3，思路同 FUSE-T）。
+# webdav-mount: 把 WebDAV 文件夹挂成 macOS 磁盘（用户态 NFSv3，思路同 FUSE-T）。
 #
 # 核心就两个名字：
 #   --remote-path   挂哪个 WebDAV 文件夹（内容）
@@ -12,7 +12,7 @@
 
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
-BIN="$HERE/davmount"
+BIN="$HERE/webdav-mount"
 
 REMOTE_PATH="/"
 VOLUME_PATH="$HOME/NAS"
@@ -58,7 +58,7 @@ fi
   -listen 127.0.0.1:52199 \
   -server-name "$SERVER_NAME" -remote-path "$REMOTE_PATH" -volume-path "$VOLUME_PATH" \
   $EXTRA &
-# NFS 用 soft 挂载：断网时快速报错而非假死；davmount 的写入先落本地缓存，
+# NFS 用 soft 挂载：断网时快速报错而非假死；webdav-mount 的写入先落本地缓存，
 # 真正的上传由后台同步完成，不受 soft 的"放弃写"风险影响。
 DPID=$!
 
@@ -66,7 +66,7 @@ for i in $(seq 1 20); do
   mount | grep -q "on $VOLUME_PATH " && break
   sleep 0.5
 done
-echo "davmount 已启动 (PID $DPID)"
+echo "webdav-mount 已启动 (PID $DPID)"
 echo "  远端内容 : $REMOTE_PATH"
 echo "  本地路径 : $VOLUME_PATH"
 echo "  磁盘名   : $VOLUME_NAME"

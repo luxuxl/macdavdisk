@@ -1,9 +1,9 @@
-# macdavdisk
+# webdav-mount-mac
 
 在 macOS 上把 WebDAV 挂载成一块磁盘。思路与 FUSE-T 相同：**用户态 NFSv3 服务器 + WebDAV 客户端**，通过 `mount_nfs` 挂到系统，不依赖内核扩展、不依赖 rclone。
 
 ```
-WebDAV(HTTPS) --HTTP--> [davmount] --NFSv3(127.0.0.1)--> mount_nfs --> 挂载点
+WebDAV(HTTPS) --HTTP--> [webdav-mount] --NFSv3(127.0.0.1)--> mount_nfs --> 挂载点
 ```
 
 ## 特性
@@ -22,25 +22,25 @@ WebDAV(HTTPS) --HTTP--> [davmount] --NFSv3(127.0.0.1)--> mount_nfs --> 挂载点
 ```bash
 brew tap luxuxl/tap
 brew trust luxuxl/tap        # 新 tap 首次需信任
-brew install macdavdisk
+brew install webdav-mount-mac
 ```
 
 **预编译二进制**（不用 Homebrew 的话）：
 
 ```bash
-curl -sSL -o /usr/local/bin/davmount \
-  https://github.com/luxuxl/macdavdisk/releases/download/v1.0.0/davmount-arm64
-chmod +x /usr/local/bin/davmount
+curl -sSL -o /usr/local/bin/webdav-mount \
+  https://github.com/luxuxl/webdav-mount-mac/releases/download/v1.0.0/webdav-mount-arm64
+chmod +x /usr/local/bin/webdav-mount
 ```
 
 **从源码构建**（需要 Go 1.25+）：
 
 ```bash
-git clone https://github.com/luxuxl/macdavdisk.git
-cd macdavdisk && go build -o davmount .
+git clone https://github.com/luxuxl/webdav-mount-mac.git
+cd webdav-mount-mac && go build -o webdav-mount .
 ```
 
-依赖库：`willscott/go-nfs`、`studio-b12/gowebdav`、`go-git/go-billy/v5`。运行时只需 `davmount` 一个二进制（8.9 MB），无需 Go。
+依赖库：`willscott/go-nfs`、`studio-b12/gowebdav`、`go-git/go-billy/v5`。运行时只需 `webdav-mount` 一个二进制（8.9 MB），无需 Go。
 
 ## 用法
 
@@ -79,7 +79,7 @@ sudo umount -f ~/迅雷下载
 
 ```bash
 sudo sh -c 'echo "127.0.0.1 NAS" >> /etc/hosts'
-./davmount -url 'https://你的NAS:5006/' -user 用户名 -pass 密码 -insecure \
+./webdav-mount -url 'https://你的NAS:5006/' -user 用户名 -pass 密码 -insecure \
   -server-name NAS -remote-path '/迅雷下载' -volume-path ~/迅雷下载 &
 # 自动挂载由程序完成；也可手动：
 sudo mount_nfs -o vers=3,tcp,port=52199,mountport=52199,nolocks,soft,timeo=50,retrans=3 \
@@ -98,7 +98,7 @@ sudo mount_nfs -o vers=3,tcp,port=52199,mountport=52199,nolocks,soft,timeo=50,re
 | `--server-name` | `NAS` | 侧栏服务器名（写 `/etc/hosts`）|
 | `-no-hosts` | false | 不改 hosts（侧栏显示 localhost）|
 | `-listen` | `127.0.0.1:52199` | NFS 监听地址 |
-| `-cache` | `~/.davmount/cache` | 本地镜像缓存目录 |
+| `-cache` | `~/.webdav-mount/cache` | 本地镜像缓存目录 |
 | `-debug` | false | 调试日志 |
 | `-fault-file` | 空 | 测试用：该文件存在时模拟网络故障 |
 
