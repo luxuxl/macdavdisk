@@ -1,5 +1,6 @@
 # 编译产物（二进制不入库，用户自行 go build）
 /davmount
+/webdav-mount
 /macdavdisk
 *.exe
 *.bin
