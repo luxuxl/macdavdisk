@@ -1,0 +1,72 @@
+name: Update Homebrew tap on release
+
+# 每次发布/更新 Release 时，自动把新的版本号、下载地址、sha256 同步到
+# luxuxl/homebrew-tap 的 Formula/macdavdisk.rb。
+on:
+  release:
+    types: [published, edited]
+
+jobs:
+  update-formula:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tap repository
+        uses: actions/checkout@v4
+        with:
+          repository: luxuxl/homebrew-tap
+          token: ${{ secrets.TAP_TOKEN }}
+          path: tap
+
+      - name: Update formula from release
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          ASSET_URL: ${{ github.event.release.assets[0].browser_download_url }}
+          ASSET_NAME: ${{ github.event.release.assets[0].name }}
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 找 arm64 的 tar.gz（文件名形如 davmount-<ver>.arm64.tar.gz）
+          URL=""
+          NAME=""
+          for asset in $(echo "$ASSET_URL"); do :; done
+          # github.event 里 assets 是数组，这里用 API 重新取，确保拿到正确的 arm64 归档
+          URL=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/${RELEASE_TAG}" \
+            | python3 -c '
+          import sys, json
+          d = json.load(sys.stdin)
+          for a in d.get("assets", []):
+              if a["name"].endswith(".arm64.tar.gz"):
+                  print(a["browser_download_url"]); break
+          ')
+          if [ -z "$URL" ]; then echo "No arm64.tar.gz asset found"; exit 1; fi
+          NAME=$(basename "$URL")
+          SHA=$(curl -sSL "$URL" | shasum -a 256 | awk '{print $1}')
+          VER="${RELEASE_TAG#v}"
+
+          F="tap/Formula/macdavdisk.rb"
+          python3 - "$F" "$VER" "$URL" "$SHA" <<'PY'
+          import sys, re
+          f, ver, url, sha = sys.argv[1:5]
+          s = open(f).read()
+          s = re.sub(r'version "[^"]+"', f'version "{ver}"', s, count=1)
+          s = re.sub(r'url "[^"]+"', f'url "{url}"', s, count=1)
+          s = re.sub(r'sha256 "[^"]+"', f'sha256 "{sha}"', s, count=1)
+          open(f, "w").write(s)
+          print(f"Updated: version={ver} sha={sha[:12]}...")
+          PY
+
+      - name: Commit and push to tap
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/macdavdisk.rb
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Update macdavdisk to ${{ github.event.release.tag_name }}"
+            git push
+          fi
