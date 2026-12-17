@@ -113,3 +113,7 @@ sudo mount_nfs -o vers=3,tcp,port=52199,mountport=52199,nolocks,soft,timeo=50,re
 - 稳定性：240 秒混合负载 RSS 恒定 7MB，无泄漏
 
 测试中的 bug 已全部修复（覆写 I/O error、读触发上传、丢更新竞态、崩溃丢数据等）。
+
+## 致谢
+
+本项目由 Tencent Hunyuan Hy（AI 助手）协作开发与测试。
