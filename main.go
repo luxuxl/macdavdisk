@@ -47,24 +47,6 @@ func dprintf(f string, a ...interface{}) {
 	}
 }
 
-// faultTransport is a test-only mechanism: while `blockFile` exists, every
-// WebDAV HTTP request fails immediately with a simulated network error.
-// This lets us test network-outage recovery deterministically without touching
-// system firewalls. In normal use blockFile is empty and it is a no-op.
-type faultTransport struct {
-	base      http.RoundTripper
-	blockFile string
-}
-
-func (t *faultTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if t.blockFile != "" {
-		if _, err := os.Stat(t.blockFile); err == nil {
-			return nil, fmt.Errorf("simulated network outage (block file present)")
-		}
-	}
-	return t.base.RoundTrip(req)
-}
-
 // mirrorFS implements billy.Filesystem backed by a local cache mirrored from WebDAV.
 type mirrorFS struct {
 	client    *gowebdav.Client
@@ -741,7 +723,6 @@ func main() {
 	insecure := flag.Bool("insecure", false, "skip TLS verification")
 	cacheDir := flag.String("cache", "", "local cache dir (default ~/.webdav-mount/cache)")
 	noHosts := flag.Bool("no-hosts", false, "don't touch /etc/hosts (server shows as localhost)")
-	faultFile := flag.String("fault-file", "", "test only: while this file exists, all WebDAV requests fail")
 	dbg := flag.Bool("debug", false, "debug logging")
 	flag.Parse()
 	debug = *dbg
@@ -787,7 +768,7 @@ func main() {
 
 	client := gowebdav.NewClient(*url, *user, *pass)
 	baseTransport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: *insecure}}
-	client.SetTransport(&faultTransport{base: baseTransport, blockFile: *faultFile})
+	client.SetTransport(baseTransport)
 	client.SetTimeout(60 * time.Second)
 
 	fs := newMirrorFS(client, *remotePath, *cacheDir)

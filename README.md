@@ -101,7 +101,6 @@ sudo mount_nfs -o vers=3,tcp,port=52199,mountport=52199,nolocks,soft,timeo=50,re
 | `-listen` | `127.0.0.1:52199` | NFS 监听地址 |
 | `-cache` | `~/.webdav-mount/cache` | 本地镜像缓存目录 |
 | `-debug` | false | 调试日志 |
-| `-fault-file` | 空 | 测试用：该文件存在时模拟网络故障 |
 
 旧参数 `-name` / `-remote` / `-volume-name` / `-mount` 仍作别名兼容。
 
