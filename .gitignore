@@ -1,7 +1,5 @@
 # 编译产物（二进制不入库，用户自行 go build）
-/davmount
 /webdav-mount
-/macdavdisk
 *.exe
 *.bin
 
@@ -11,8 +9,8 @@
 *.out
 
 # 本地缓存与凭据（运行时产生）
-.davmount/
-.davmount_*/
+.webdav-mount/
+.webdav-mount_*/
 *.dirty
 *.davtmp
 
