@@ -29,7 +29,7 @@ brew install webdav-mount-mac
 
 ```bash
 curl -sSL -o /tmp/webdav-mount.tar.gz \
-  https://github.com/luxuxl/webdav-mount-mac/releases/download/v1.0.0/webdav-mount-1.0.0.arm64.tar.gz
+  https://github.com/luxuxl/webdav-mount-mac/releases/download/v1.0.0/webdav-mount-arm64-1.0.0.tar.gz
 tar -xzf /tmp/webdav-mount.tar.gz
 sudo install -m 755 webdav-mount /usr/local/bin/
 ```
