@@ -59,6 +59,23 @@ type mirrorFS struct {
 	dirty     map[string]time.Time // path -> last modification time (unsynced)
 	uploading map[string]bool
 	stop      chan struct{}
+	onGone    func() // called once when the remote root is gone (404)
+	goneOnce  sync.Once
+}
+
+// checkGone inspects a WebDAV error. If it is a 404, it verifies whether the
+// remote ROOT is also gone (the whole share renamed/deleted). In that case it
+// fires onGone exactly once. A 404 on a child (file deleted) does NOT trigger.
+func (f *mirrorFS) checkGone(err error) {
+	if err == nil || !gowebdav.IsErrNotFound(err) || f.onGone == nil {
+		return
+	}
+	go func() {
+		// Confirm by STAT-ing the export root. If it also 404s, the share is gone.
+		if _, e := f.client.Stat(f.remote("/")); gowebdav.IsErrNotFound(e) {
+			f.goneOnce.Do(f.onGone)
+		}
+	}()
 }
 
 func newMirrorFS(client *gowebdav.Client, root, cache string) *mirrorFS {
@@ -146,6 +163,7 @@ func (f *mirrorFS) listDir(v string) error {
 
 	entries, err := f.client.ReadDir(f.remote(v))
 	if err != nil {
+		f.checkGone(err)
 		return err
 	}
 	var subdirs []string
@@ -236,6 +254,7 @@ func (f *mirrorFS) fetchFile(v string) error {
 	tmp := lp + ".davtmp"
 	stream, err := f.client.ReadStream(f.remote(v))
 	if err != nil {
+		f.checkGone(err)
 		return err
 	}
 	defer stream.Close()
@@ -282,6 +301,7 @@ func (f *mirrorFS) pushFile(v string) error {
 		return err
 	}
 	if err := f.client.Write(f.remote(v), data, 0644); err != nil {
+		f.checkGone(err)
 		log.Printf("pushFile %q failed: %v", v, err)
 		return err
 	}
@@ -418,6 +438,9 @@ func (f *mirrorFS) OpenFile(v string, flag int, perm os.FileMode) (billy.File, e
 	// stat remote and create a sparse placeholder + pending marker.
 	if _, err := os.Lstat(lp); os.IsNotExist(err) {
 		rinfo, serr := f.client.Stat(f.remote(v))
+		if serr != nil {
+			f.checkGone(serr)
+		}
 		if serr == nil && !rinfo.IsDir() {
 			sp, _ := os.Create(lp)
 			if sp != nil {
@@ -484,6 +507,7 @@ func (f *mirrorFS) Stat(v string) (os.FileInfo, error) {
 	}
 	info, err := f.client.Stat(f.remote(v))
 	if err != nil {
+		f.checkGone(err)
 		return nil, err
 	}
 	os.MkdirAll(filepath.Dir(lp), 0755)
@@ -512,6 +536,7 @@ func (f *mirrorFS) Rename(a, b string) error {
 		return err
 	}
 	if err := f.client.Rename(f.remote(a), f.remote(b), true); err != nil {
+		f.checkGone(err)
 		return err
 	}
 	f.clearDirty(a)
@@ -523,6 +548,7 @@ func (f *mirrorFS) Remove(v string) error {
 		return err
 	}
 	if err := f.client.RemoveAll(f.remote(v)); err != nil {
+		// RemoveAll treats 404 as success, so no checkGone needed here.
 		return err
 	}
 	f.clearDirty(v)
@@ -532,7 +558,11 @@ func (f *mirrorFS) MkdirAll(v string, perm os.FileMode) error {
 	if err := os.MkdirAll(f.local(v), perm); err != nil {
 		return err
 	}
-	return f.client.MkdirAll(f.remote(v), perm)
+	if err := f.client.MkdirAll(f.remote(v), perm); err != nil {
+		f.checkGone(err)
+		return err
+	}
+	return nil
 }
 
 // billy.Change interface: needed by go-nfs SETATTR (chmod/chown/utimes).
@@ -774,6 +804,13 @@ func main() {
 	fs := newMirrorFS(client, *remotePath, *cacheDir)
 	if _, err := fs.client.Stat(fs.remote("/")); err != nil {
 		log.Fatalf("WebDAV root unreachable: %v", err)
+	}
+	// When the remote share is gone (renamed/deleted), umount and exit so this
+	// volume disappears cleanly instead of hanging around in a broken state.
+	fs.onGone = func() {
+		log.Printf("remote share %q is gone (404); unmounting %s", *remotePath, mountPoint)
+		exec.Command("umount", "-f", mountPoint).Run()
+		os.Exit(0)
 	}
 	go fs.syncLoop()
 	// Light warmup: just the top level. Deeper dirs are prefetched lazily
