@@ -1,6 +1,6 @@
 name: Update Homebrew tap on release
 
-# 每次发布/更新 Release 时，自动把新的版本号、下载地址、sha256 同步到
+# Release 发布/编辑时，把版本号、两个架构的下载地址与 sha256 同步到
 # luxuxl/homebrew-tap 的 Formula/webdav-mount-mac.rb。
 on:
   workflow_dispatch:
@@ -20,53 +20,62 @@ jobs:
 
       - name: Update formula from release
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || 'latest' }}
-          ASSET_URL: ${{ github.event.release.assets[0].browser_download_url }}
-          ASSET_NAME: ${{ github.event.release.assets[0].name }}
           GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || 'latest' }}
         run: |
           set -euo pipefail
-          # 找 arm64 的 tar.gz（文件名形如 webdav-mount-<ver>.arm64.tar.gz）
-          URL=""
-          NAME=""
-          for asset in $(echo "$ASSET_URL"); do :; done
-          # github.event 里 assets 是数组，这里用 API 重新取，确保拿到正确的 arm64 归档
-          if [ "$RELEASE_TAG" = "latest" ]; then
-            REL_PATH="/releases/latest"
-          else
-            REL_PATH="/releases/tags/${RELEASE_TAG}"
-          fi
+          if [ "$RELEASE_TAG" = "latest" ]; then REL_PATH="/releases/latest"; else REL_PATH="/releases/tags/${RELEASE_TAG}"; fi
           REL_JSON=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/${{ github.repository }}${REL_PATH}")
-          URL=$(echo "$REL_JSON" | python3 -c '
-          import sys, json
-          d = json.load(sys.stdin)
-          for a in d.get("assets", []):
-              import re
-              if re.match(r"^webdav-mount-[0-9].*-arm64\.tar\.gz$", a["name"]):
-                  print(a["browser_download_url"]); break
-          ')
-          if [ -z "$URL" ]; then echo "No arm64.tar.gz asset found"; exit 1; fi
-          NAME=$(basename "$URL")
-          SHA=$(curl -sSL "$URL" | shasum -a 256 | awk '{print $1}')
-          # 从 Release 自身的 tag_name 取版本，dispatch 时也正确
+
+          # 版本从 release 的 tag_name 取
           VER=$(echo "$REL_JSON" | python3 -c 'import sys,json;print(json.load(sys.stdin)["tag_name"].lstrip("v"))')
 
+          # 分别取 arm64 / amd64 归档的 URL
+          URL_ARM=$(echo "$REL_JSON" | python3 -c '
+          import sys,json,re
+          d=json.load(sys.stdin)
+          for a in d.get("assets",[]):
+            if re.search(r"-arm64\.tar\.gz$", a["name"]): print(a["browser_download_url"]); break
+          ')
+          URL_INTEL=$(echo "$REL_JSON" | python3 -c '
+          import sys,json,re
+          d=json.load(sys.stdin)
+          for a in d.get("assets",[]):
+            if re.search(r"-amd64\.tar\.gz$", a["name"]): print(a["browser_download_url"]); break
+          ')
+          echo "arm64: ${URL_ARM:-MISSING}"
+          echo "amd64: ${URL_INTEL:-MISSING}"
+          [ -z "$URL_ARM" ] && { echo "arm64 asset missing"; exit 1; }
+          [ -z "$URL_INTEL" ] && { echo "amd64 asset missing"; exit 1; }
+
+          SHA_ARM=$(curl -sSL "$URL_ARM" | shasum -a 256 | awk '{print $1}')
+          SHA_INTEL=$(curl -sSL "$URL_INTEL" | shasum -a 256 | awk '{print $1}')
+          echo "sha arm64=${SHA_ARM:0:12} intel=${SHA_INTEL:0:12}"
+
           F="tap/Formula/webdav-mount-mac.rb"
-          python3 - "$F" "$VER" "$URL" "$SHA" <<'PY'
+          python3 - "$F" "$VER" "$URL_ARM" "$SHA_ARM" "$URL_INTEL" "$SHA_INTEL" <<'PY'
           import sys, re
-          f, ver, url, sha = sys.argv[1:5]
+          f, ver, ua, sa, ui, si = sys.argv[1:7]
           s = open(f).read()
           s = re.sub(r'version "[^"]+"', f'version "{ver}"', s, count=1)
-          s = re.sub(r'url "[^"]+"', f'url "{url}"', s, count=1)
-          s = re.sub(r'sha256 "[^"]+"', f'sha256 "{sha}"', s, count=1)
+          # 替换 on_arm 块内的 url / sha256
+          def repl_block(text, block, url, sha):
+            pat = re.compile(r'(on_' + block + r' do.*?)(\n\s*url ")[^"]+(")(\n\s*sha256 ")[^"]+(")', re.S)
+            return pat.sub(lambda m: m.group(1)+m.group(2)+url+m.group(3)+m.group(4)+sha+m.group(5), text, count=1)
+          # 若 formula 尚无 on_intel 块，先插入
+          if "on_intel do" not in s:
+            arm_block = re.search(r'(on_arm do.*?\n\s*end)', s, re.S)
+            if arm_block:
+              intel_block = arm_block.group(1).replace("on_arm", "on_intel")
+              s = s[:arm_block.end()] + "\n\n  " + intel_block + s[arm_block.end():]
+          s = repl_block(s, "arm", ua, sa)
+          s = repl_block(s, "intel", ui, si)
           open(f, "w").write(s)
-          print(f"Updated: version={ver} sha={sha[:12]}...")
+          print("formula updated")
           PY
 
       - name: Commit and push to tap
-        env:
-          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
         run: |
           cd tap
           git config user.name "github-actions[bot]"

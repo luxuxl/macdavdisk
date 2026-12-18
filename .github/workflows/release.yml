@@ -1,0 +1,71 @@
+name: Build and Release
+
+# 推送 v* tag（如 v1.0.1）时自动：
+#   1. 交叉编译 darwin/arm64 和 darwin/amd64
+#   2. 各自打包为 webdav-mount-<版本>-<架构>.tar.gz
+#   3. 创建 Release 并上传所有归档
+# 之后 update-tap.yml 会被 release 事件触发，自动同步 tap。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.1)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goarch: arm64
+          - goarch: amd64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build darwin/${{ matrix.goarch }}
+        env:
+          GOOS: darwin
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          go build -trimpath -o webdav-mount .
+          tar -czf "webdav-mount-${VER}-${{ matrix.goarch }}.tar.gz" webdav-mount
+          ls -lh *.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.goarch }}
+          path: webdav-mount-*.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create Release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          gh release create "$TAG" artifacts/*.tar.gz \
+            --title "$TAG" \
+            --generate-notes
