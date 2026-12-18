@@ -74,3 +74,17 @@ jobs:
           gh release create "$TAG" artifacts/*.tar.gz \
             --title "$TAG" \
             --generate-notes
+
+      # 用 github.token 创建的 Release 不会触发其他 workflow（GitHub 防循环设计），
+      # 所以这里用 TAP_TOKEN 显式触发 tap 更新。
+      - name: Trigger Homebrew tap update
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          curl -sSf -X POST \
+            -H "Authorization: Bearer $TAP_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -d '{"ref":"main"}' \
+            https://api.github.com/repos/luxuxl/webdav-mount-mac/actions/workflows/update-tap.yml/dispatches
+          echo "tap update triggered"
