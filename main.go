@@ -711,7 +711,7 @@ func main() {
 	remotePath := flag.String("remote-path", "/",
 		"WebDAV folder to mount as the disk root, e.g. /迅雷下载")
 	volumePath := flag.String("volume-path", "",
-		"local mount path; last component is the Finder disk name (default ~/NAS)")
+		"local mount path; last component is the Finder disk name (default /Volumes/NAS)")
 
 	// Backwards-compatible aliases (deprecated; use the long names above).
 	oldName := flag.String("name", "", "(deprecated) alias of -server-name")
@@ -749,10 +749,10 @@ func main() {
 		h, _ := os.UserHomeDir()
 		*cacheDir = filepath.Join(h, ".webdav-mount", "cache")
 	}
-	// Expand ~ and default to ~/NAS.
+	// Expand ~ and default to /Volumes/NAS (macOS standard mount location).
 	home, _ := os.UserHomeDir()
 	if *volumePath == "" {
-		*volumePath = filepath.Join(home, "NAS")
+		*volumePath = "/Volumes/NAS"
 	} else if strings.HasPrefix(*volumePath, "~/") {
 		*volumePath = filepath.Join(home, (*volumePath)[2:])
 	} else if *volumePath == "~" {

@@ -52,7 +52,7 @@ export DAVMOUNT_URL='https://你的NAS:5006/'
 export DAVMOUNT_USER='用户名'
 export DAVMOUNT_PASS='密码'
 sudo --preserve-env=DAVMOUNT_URL,DAVMOUNT_USER,DAVMOUNT_PASS ./mount.sh \
-  --remote-path '/迅雷下载' --volume-path ~/迅雷下载
+  --remote-path '/迅雷下载' --volume-path /Volumes/迅雷下载
 ```
 
 点开 `~/迅雷下载` 直接是远端该文件夹的内容。核心就两个参数：
@@ -81,7 +81,7 @@ sudo umount -f ~/迅雷下载
 ```bash
 sudo sh -c 'echo "127.0.0.1 NAS" >> /etc/hosts'
 ./webdav-mount -url 'https://你的NAS:5006/' -user 用户名 -pass 密码 -insecure \
-  -server-name NAS -remote-path '/迅雷下载' -volume-path ~/迅雷下载 &
+  -server-name NAS -remote-path '/迅雷下载' -volume-path /Volumes/迅雷下载 &
 # 自动挂载由程序完成；也可手动：
 sudo mount_nfs -o vers=3,tcp,port=52199,mountport=52199,nolocks,soft,timeo=50,retrans=3 \
   NAS:/ ~/迅雷下载
@@ -95,7 +95,7 @@ sudo mount_nfs -o vers=3,tcp,port=52199,mountport=52199,nolocks,soft,timeo=50,re
 | `-user` / `-pass` | 无（必填）| 账号密码 |
 | `-insecure` | false | 跳过 TLS 校验（自签证书需要）|
 | `--remote-path` | `/` | 挂哪个远端文件夹作为卷根 |
-| `--volume-path` | `~/NAS` | 本地挂载路径；最后一段即磁盘名 |
+| `--volume-path` | `/Volumes/NAS` | 本地挂载路径；最后一段即磁盘名 |
 | `--server-name` | `NAS` | 侧栏服务器名（写 `/etc/hosts`）|
 | `-no-hosts` | false | 不改 hosts（侧栏显示 localhost）|
 | `-listen` | `127.0.0.1:52199` | NFS 监听地址 |
