@@ -28,9 +28,10 @@ brew install webdav-mount-mac
 **预编译二进制**（不用 Homebrew 的话）：
 
 ```bash
-curl -sSL -o /usr/local/bin/webdav-mount \
-  https://github.com/luxuxl/webdav-mount-mac/releases/download/v1.0.0/webdav-mount-arm64
-chmod +x /usr/local/bin/webdav-mount
+curl -sSL -o /tmp/webdav-mount.tar.gz \
+  https://github.com/luxuxl/webdav-mount-mac/releases/download/v1.0.0/webdav-mount-1.0.0.arm64.tar.gz
+tar -xzf /tmp/webdav-mount.tar.gz
+sudo install -m 755 webdav-mount /usr/local/bin/
 ```
 
 **从源码构建**（需要 Go 1.25+）：
