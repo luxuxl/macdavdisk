@@ -87,6 +87,9 @@ sudo umount -f '/Volumes/要挂载的文件夹'
 | `--server-name` | `NAS` | 侧栏服务器名（写 `/etc/hosts`）|
 | `-no-hosts` | false | 不改 hosts（侧栏显示 localhost）|
 | `-listen` | `127.0.0.1:52199` | NFS 监听地址 |
+| `-warmup-depth` | `3` | 启动时后台预列的目录层级（0 关闭；越大冷进入越快但启动预热久）|
+| `-install-login` | false | 用当前参数安装一个开机自启的 LaunchDaemon，然后退出（需 sudo）|
+| `-uninstall-login` | false | 卸载当前卷对应的 LaunchDaemon，然后退出（需 sudo）|
 | `-cache` | `~/.webdav-mount/cache` | 本地镜像缓存目录（建议指定 `/tmp/<名>` 避免占用家目录）|
 | `-debug` | false | 调试日志 |
 
@@ -100,9 +103,21 @@ sudo umount -f '/Volumes/要挂载的文件夹'
 - 缓存占用本地磁盘（约等于访问过的文件总量）
 - 不支持符号链接（WebDAV 无标准符号链接语义）
 
-## TODO
+## 登录启动
 
-- **登录启动参数**：增加一个参数（如 `--install-login` / `--login-start`），运行后自动配置登录自启（为要挂载的每个文件夹生成 LaunchDaemon plist 到 `/Library/LaunchDaemons/` 并加载），无需用户手动写 plist。通过该参数即可开启"登录启动"，卸载时提供对应参数清理。
+用 `-install-login` 把当前挂载配置装成开机自启（生成 LaunchDaemon 并加载），`-uninstall-login` 卸载：
+
+```bash
+# 开启登录启动（用当前这次的命令参数作为自启配置）
+sudo webdav-mount -url '...' -user ... -pass ... -insecure \
+  --server-name NAS --remote-path '/文件夹' --volume-path '/Volumes/文件夹' \
+  -install-login
+
+# 关闭登录启动（按卷名定位，参数只需给对 volume-path）
+sudo webdav-mount --volume-path '/Volumes/文件夹' -uninstall-login
+```
+
+自启的 Label 为 `com.luxury.webdavmount.<卷名>`，配置文件在 `/Library/LaunchDaemons/`。
 
 ## 致谢
 

@@ -148,6 +148,12 @@ func (f *mirrorFS) clearDirty(v string) {
 	os.Remove(f.metaPath(v))
 }
 
+// xmlEscape escapes a string for embedding in an XML plist element.
+func xmlEscape(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "'", "&apos;")
+	return r.Replace(s)
+}
+
 // isJunk reports macOS/Windows metadata files that should never be mirrored,
 // uploaded, or shown. Finder creates these automatically when browsing a volume.
 func isJunk(name string) bool {
@@ -808,12 +814,38 @@ func main() {
 	oldMount := flag.String("mount", "", "(deprecated) alias of -volume-path")
 
 	listen := flag.String("listen", "127.0.0.1:52199", "NFS listen address")
+	warmupDepth := flag.Int("warmup-depth", 3, "directory levels to pre-list in background on startup (0 disables)")
 	insecure := flag.Bool("insecure", false, "skip TLS verification")
 	cacheDir := flag.String("cache", "", "local cache dir (default ~/.webdav-mount/cache)")
 	noHosts := flag.Bool("no-hosts", false, "don't touch /etc/hosts (server shows as localhost)")
+	installLogin := flag.Bool("install-login", false, "install a LoginDaemon for this volume using current args, then exit (requires sudo)")
+	uninstallLogin := flag.Bool("uninstall-login", false, "remove the LoginDaemon for this volume, then exit (requires sudo)")
 	dbg := flag.Bool("debug", false, "debug logging")
 	flag.Parse()
 	debug = *dbg
+	// Uninstall only needs the volume path; handle it before any required-arg
+	// checks so `-uninstall-login` works with just --volume-path.
+	if *uninstallLogin {
+		if os.Geteuid() != 0 {
+			log.Fatal("需要 sudo 运行以管理登录启动")
+		}
+		vp := *volumePath
+		if vp == "" {
+			if *oldVolume != "" {
+				vp = *oldVolume
+			} else if *oldMount != "" {
+				vp = *oldMount
+			}
+		}
+		if vp == "" {
+			log.Fatal("卸载需要指定 --volume-path")
+		}
+		label := "com.luxury.webdavmount." + filepath.Base(vp)
+		exec.Command("launchctl", "bootout", "system/"+label).Run()
+		os.Remove("/Library/LaunchDaemons/" + label + ".plist")
+		fmt.Printf("已卸载登录启动: %s\n", label)
+		return
+	}
 	if *url == "" {
 		log.Fatal("provide -url (WebDAV base URL)")
 	}
@@ -854,6 +886,67 @@ func main() {
 		}
 	}
 
+	// Login-start install: use the current full command to build a LaunchDaemon.
+	if *installLogin {
+		label := "com.luxury.webdavmount." + volumeName
+		plistPath := "/Library/LaunchDaemons/" + label + ".plist"
+		if os.Geteuid() != 0 {
+			log.Fatal("需要 sudo 运行以管理登录启动")
+		}
+		// Build ProgramArguments from the exact args used to invoke us, minus
+		// the management flags themselves (avoid re-install loops on boot).
+		// Use the EXACT binary that is running `install-login`, so the plist
+		// always references a binary that understands these flags. (A stale
+		// brew binary may lack newer flags like -warmup-depth.)
+		exe, _ := os.Executable()
+		args := []string{exe}
+		for _, a := range os.Args[1:] {
+			if a == "-install-login" || a == "--install-login" ||
+				a == "-uninstall-login" || a == "--uninstall-login" {
+				continue
+			}
+			args = append(args, a)
+		}
+		port := portOf(*listen)
+		xmlArgs := ""
+		for _, a := range args {
+			xmlArgs += "        <string>" + xmlEscape(a) + "</string>\n"
+		}
+		plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>%s</string>
+    <key>ProgramArguments</key>
+    <array>
+%s    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/tmp/wm-%s.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/wm-%s.err</string>
+</dict>
+</plist>
+`, label, xmlArgs, port, port)
+		tmp := "/tmp/" + label + ".plist"
+		if err := os.WriteFile(tmp, []byte(plist), 0644); err != nil {
+			log.Fatalf("写 plist 失败: %v", err)
+		}
+		exec.Command("cp", tmp, plistPath).Run()
+		exec.Command("chown", "root:wheel", plistPath).Run()
+		exec.Command("chmod", "644", plistPath).Run()
+		exec.Command("launchctl", "bootout", "system/"+label).Run() // ignore if not loaded
+		if out, err := exec.Command("launchctl", "bootstrap", "system", plistPath).CombinedOutput(); err != nil {
+			log.Fatalf("加载 plist 失败: %v %s", err, out)
+		}
+		fmt.Printf("已安装登录启动: %s\n  配置: %s\n", label, plistPath)
+		return
+	}
+
 	client := gowebdav.NewClient(*url, *user, *pass)
 	baseTransport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: *insecure}}
 	client.SetTransport(baseTransport)
@@ -873,7 +966,9 @@ func main() {
 	go fs.syncLoop()
 	// Light warmup: just the top level. Deeper dirs are prefetched lazily
 	// (siblings) when one is actually accessed, avoiding a full-tree scan.
-	go fs.warmup(1)
+	if *warmupDepth > 0 {
+		go fs.warmup(*warmupDepth)
+	}
 
 	cacheHandler := nfshelpers.NewCachingHandler(nfshelpers.NewNullAuthHandler(fs), 1024)
 	listener, err := net.Listen("tcp", *listen)
