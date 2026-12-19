@@ -52,6 +52,7 @@ type mirrorFS struct {
 	client    *gowebdav.Client
 	root      string
 	cache     string
+	metaDir   string // dirty markers live OUTSIDE the exported cache tree
 	mu        sync.Mutex
 	loaded    map[string]bool      // dirs whose listing has been fetched
 	sizeHint  map[string]int64     // remote size for unfetched placeholders
@@ -80,40 +81,62 @@ func (f *mirrorFS) checkGone(err error) {
 
 func newMirrorFS(client *gowebdav.Client, root, cache string) *mirrorFS {
 	os.MkdirAll(cache, 0755)
+	// Meta dir is a SIBLING of the cache root (outside the exported tree), so
+	// dirty markers are never exposed through the mounted volume.
+	metaDir := filepath.Join(filepath.Dir(cache), "."+filepath.Base(cache)+"-meta")
+	os.MkdirAll(metaDir, 0755)
 	f := &mirrorFS{
-		client: client, root: root, cache: cache,
+		client: client, root: root, cache: cache, metaDir: metaDir,
 		loaded: map[string]bool{}, sizeHint: map[string]int64{},
 		pending: map[string]bool{},
 		dirty:   map[string]time.Time{}, uploading: map[string]bool{},
 		stop: make(chan struct{}),
 	}
-	// Recover from a crash: clean partial downloads and re-discover unsynced
-	// writes. Dirty state is persisted as a sidecar marker so a hard kill does
-	// not silently lose writes that were still in the quiet period.
+	// Clean leftovers from old versions: partial downloads and .dirty markers
+	// that used to sit inside the cache tree (and leaked into the mount).
 	filepath.Walk(cache, func(p string, info os.FileInfo, err error) error {
 		if err != nil || info == nil || info.IsDir() {
 			return nil
 		}
-		if strings.HasSuffix(p, ".davtmp") {
+		if strings.HasSuffix(p, ".davtmp") || strings.HasSuffix(p, ".dirty") {
 			os.Remove(p)
-		} else if strings.HasSuffix(p, ".dirty") {
-			v := "/" + filepath.ToSlash(strings.TrimPrefix(filepath.Clean(p), cache))
-			v = strings.TrimSuffix(v, ".dirty")
-			f.dirty[key(v)] = time.Now()
-			os.Remove(p) // marker consumed; will be recreated if still dirty
+		} else if isJunk(info.Name()) {
+			os.Remove(p)
 		}
+		return nil
+	})
+	// Recover dirty state from the external meta dir.
+	filepath.Walk(metaDir, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info == nil || info.IsDir() || !strings.HasSuffix(p, ".dirty") {
+			return nil
+		}
+		rel := strings.TrimPrefix(filepath.ToSlash(strings.TrimPrefix(p, metaDir)), "/")
+		v := strings.TrimSuffix(rel, ".dirty")
+		f.dirty[key(v)] = time.Now() // re-sync on startup; safe to re-PUT
 		return nil
 	})
 	return f
 }
 
-// markDirty records a write both in memory and as a crash-survivable sidecar.
+// metaPath maps a virtual path to its dirty-marker file in the external meta dir.
+func (f *mirrorFS) metaPath(v string) string {
+	rel := filepath.FromSlash(strings.TrimPrefix(key(v), "/"))
+	return filepath.Join(f.metaDir, rel+".dirty")
+}
+
+// markDirty records a write in memory plus a crash-survivable marker kept
+// OUTSIDE the exported cache tree. macOS junk files are ignored entirely.
 func (f *mirrorFS) markDirty(v string, t time.Time) {
 	v = key(v)
+	if isJunk(path.Base(v)) {
+		return
+	}
 	f.mu.Lock()
 	f.dirty[v] = t
 	f.mu.Unlock()
-	if err := os.WriteFile(f.local(v)+".dirty", []byte(t.Format(time.RFC3339Nano)), 0644); err != nil {
+	mp := f.metaPath(v)
+	os.MkdirAll(filepath.Dir(mp), 0755)
+	if err := os.WriteFile(mp, []byte(t.Format(time.RFC3339Nano)), 0644); err != nil {
 		dprintf("markDirty sidecar %q: %v", v, err)
 	}
 }
@@ -122,7 +145,22 @@ func (f *mirrorFS) clearDirty(v string) {
 	f.mu.Lock()
 	delete(f.dirty, v)
 	f.mu.Unlock()
-	os.Remove(f.local(v) + ".dirty")
+	os.Remove(f.metaPath(v))
+}
+
+// isJunk reports macOS/Windows metadata files that should never be mirrored,
+// uploaded, or shown. Finder creates these automatically when browsing a volume.
+func isJunk(name string) bool {
+	if name == ".DS_Store" || name == ".localized" || name == "Thumbs.db" || name == "desktop.ini" {
+		return true
+	}
+	if strings.HasPrefix(name, "._") { // AppleDouble resource forks
+		return true
+	}
+	if len(name) == 5 && strings.HasPrefix(name, "Icon") && name[4] == 13 { // Icon\r
+		return true
+	}
+	return false
 }
 
 // key normalizes any virtual path to a single canonical form used as map key.
@@ -168,6 +206,9 @@ func (f *mirrorFS) listDir(v string) error {
 	}
 	var subdirs []string
 	for _, e := range entries {
+		if isJunk(e.Name()) {
+			continue // skip macOS metadata files from remote listings
+		}
 		child := key(path.Join(v, e.Name()))
 		lp := f.local(child)
 		if e.IsDir() {
@@ -296,6 +337,17 @@ func (f *mirrorFS) pushFile(v string) error {
 	before := f.dirty[v] // snapshot; if it changes during PUT, re-sync needed
 	f.mu.Unlock()
 	defer func() { f.mu.Lock(); delete(f.uploading, v); f.mu.Unlock() }()
+	// Never upload macOS junk; just drop the marker.
+	if isJunk(path.Base(v)) {
+		f.clearDirty(v)
+		return nil
+	}
+	// A directory cannot be PUT as a file. Finder metadata writes can mark a
+	// directory dirty; skip it so the marker does not get stuck forever.
+	if info, err := os.Stat(f.local(v)); err == nil && info.IsDir() {
+		f.clearDirty(v)
+		return nil
+	}
 	data, err := os.ReadFile(f.local(v))
 	if err != nil {
 		return err
@@ -596,6 +648,9 @@ func (f *mirrorFS) ReadDir(v string) ([]os.FileInfo, error) {
 	}
 	out := make([]os.FileInfo, 0, len(entries))
 	for _, e := range entries {
+		if isJunk(e.Name()) {
+			continue // hide Finder metadata files from the mounted volume
+		}
 		if info, err := e.Info(); err == nil {
 			out = append(out, info)
 		}
@@ -712,14 +767,17 @@ func (m *mFile) Close() error {
 	if err := m.File.Close(); err != nil {
 		return err
 	}
-	// Refresh the dirty timestamp so syncLoop uploads only after a quiet
-	// period (go-nfs opens/closes the file on every WRITE chunk).
-	m.fs.mu.Lock()
-	if _, ok := m.fs.dirty[m.v]; ok {
-		m.fs.dirty[m.v] = time.Now()
-		os.WriteFile(m.fs.local(m.v)+".dirty", []byte(time.Now().Format(time.RFC3339Nano)), 0644)
+	// Refresh the in-memory timestamp only (go-nfs opens/closes on every WRITE
+	// chunk). Do NOT touch the sidecar here: rewriting it per chunk caused
+	// heavy disk churn and kept the quiet-period from ever being reached.
+	// The marker was already written by markDirty and is cleared on sync.
+	if !isJunk(path.Base(m.v)) {
+		m.fs.mu.Lock()
+		if _, ok := m.fs.dirty[m.v]; ok {
+			m.fs.dirty[m.v] = time.Now()
+		}
+		m.fs.mu.Unlock()
 	}
-	m.fs.mu.Unlock()
 	return nil
 }
 
