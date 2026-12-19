@@ -122,6 +122,10 @@ sudo mount_nfs -o vers=3,tcp,port=52199,mountport=52199,nolocks,soft,timeo=50,re
 
 测试中的 bug 已全部修复（覆写 I/O error、读触发上传、丢更新竞态、崩溃丢数据等）。
 
+## TODO
+
+- **登录启动参数**：增加一个参数（如 `--install-login` / `--login-start`），运行后自动配置登录自启（生成 LaunchDaemon plist 到 `/Library/LaunchDaemons/` 并加载），无需用户手动执行 `install-daemons.sh`。通过该参数即可开启"登录启动"，卸载时提供对应参数清理。
+
 ## 致谢
 
 本项目由 Tencent Hunyuan Hy（AI 助手）协作开发与测试。
